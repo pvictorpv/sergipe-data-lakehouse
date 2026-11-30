@@ -1,0 +1,24 @@
+# Dados locais do Data Lakehouse (nunca versionar dados brutos ou processados)
+data/
+
+# Ambiente virtual Python
+.venv/
+venv/
+
+# Cache e artefatos Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Variáveis de ambiente e segredos
+.env
+.env.*
+
+# Arquivos temporários e de sistema operacional
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
