@@ -1,8 +1,11 @@
 """Construção da camada Silver dimensional usando DuckDB SQL.
 
-Lê os Parquets brutos da Bronze e gera de forma atômica e idempotente:
-1. data/silver/dim_municipios_se.parquet (Tabela Dimensão dos 75 municípios)
-2. data/silver/fato_censo2022_demografia_se.parquet (Tabela Fato demográfica Censo 2022)
+Lê os Parquets brutos da Bronze + seed institucional de Territórios de Planejamento (SEPLAN)
+e gera de forma atômica e idempotente:
+1. data/silver/dim_municipios_se.parquet (Dimensão conformada dos 75 municípios + Territórios SEPLAN)
+2. data/silver/fato_censo2022_demografia_se.parquet (Fato demográfica Censo 2022)
+3. data/silver/fato_educacao_alfabetizacao_se.parquet (Fato Educação — Alfabetização Censo 2022)
+4. data/silver/fato_pib_municipios_se.parquet (Fato Economia — PIB dos Municípios 2023)
 """
 
 from __future__ import annotations
@@ -16,11 +19,17 @@ import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+SEED_TERRITORIOS = PROJECT_ROOT / "seeds" / "territorios_planejamento_se.csv"
+
 BRONZE_MUNICIPIOS = PROJECT_ROOT / "data" / "bronze" / "ibge_municipios_se.parquet"
 BRONZE_CENSO2022 = PROJECT_ROOT / "data" / "bronze" / "ibge_censo2022_populacao_se.parquet"
+BRONZE_ALFABETIZACAO = PROJECT_ROOT / "data" / "bronze" / "ibge_censo2022_alfabetizacao_se.parquet"
+BRONZE_PIB = PROJECT_ROOT / "data" / "bronze" / "ibge_pib_municipios_se.parquet"
 
 SILVER_DIM_MUNICIPIOS = PROJECT_ROOT / "data" / "silver" / "dim_municipios_se.parquet"
 SILVER_FATO_CENSO2022 = PROJECT_ROOT / "data" / "silver" / "fato_censo2022_demografia_se.parquet"
+SILVER_FATO_ALFABETIZACAO = PROJECT_ROOT / "data" / "silver" / "fato_educacao_alfabetizacao_se.parquet"
+SILVER_FATO_PIB = PROJECT_ROOT / "data" / "silver" / "fato_pib_municipios_se.parquet"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,37 +69,71 @@ def _export_query_atomic(con: duckdb.DuckDBPyConnection, select_sql: str, output
 
 
 def build_dim_municipios(con: duckdb.DuckDBPyConnection) -> int:
-    """Padroniza e deduplica a tabela-mãe de municípios de Sergipe."""
-    if not BRONZE_MUNICIPIOS.exists():
-        raise FileNotFoundError(f"Arquivo Bronze não encontrado: {BRONZE_MUNICIPIOS}")
+    """Padroniza os municípios do IBGE e enriquece com os 8 Territórios de Planejamento (SEPLAN)."""
+    for required in (BRONZE_MUNICIPIOS, SEED_TERRITORIOS):
+        if not required.exists():
+            raise FileNotFoundError(f"Arquivo necessário não encontrado: {required}")
 
     select_sql = f"""
+        WITH municipios_dedup AS (
+            SELECT
+                CAST(codigo_ibge AS BIGINT) AS codigo_ibge,
+                TRIM(nome) AS nome,
+                UPPER(strip_accents(TRIM(nome))) AS nome_normalizado,
+                CAST(uf_id AS BIGINT) AS uf_id,
+                UPPER(TRIM(uf_sigla)) AS uf_sigla,
+                TRIM(uf_nome) AS uf_nome,
+                CAST(regiao_id AS BIGINT) AS regiao_id,
+                UPPER(TRIM(regiao_sigla)) AS regiao_sigla,
+                TRIM(regiao_nome) AS regiao_nome,
+                CAST(mesorregiao_id AS BIGINT) AS mesorregiao_id,
+                TRIM(mesorregiao_nome) AS mesorregiao_nome,
+                CAST(microrregiao_id AS BIGINT) AS microrregiao_id,
+                TRIM(microrregiao_nome) AS microrregiao_nome,
+                CAST(regiao_intermediaria_id AS BIGINT) AS regiao_intermediaria_id,
+                TRIM(regiao_intermediaria_nome) AS regiao_intermediaria_nome,
+                CAST(regiao_imediata_id AS BIGINT) AS regiao_imediata_id,
+                TRIM(regiao_imediata_nome) AS regiao_imediata_nome,
+                _ingested_at_utc
+            FROM read_parquet('{_sql_path(BRONZE_MUNICIPIOS)}')
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY codigo_ibge
+                ORDER BY _ingested_at_utc DESC
+            ) = 1
+        ),
+        territorios_seed AS (
+            SELECT
+                CAST(codigo_ibge AS BIGINT) AS codigo_ibge,
+                TRIM(territorio_planejamento) AS territorio_planejamento,
+                TRIM(norma_referencia) AS territorio_norma_referencia
+            FROM read_csv_auto('{_sql_path(SEED_TERRITORIOS)}', header=true)
+        )
         SELECT
-            CAST(codigo_ibge AS BIGINT) AS codigo_ibge,
-            TRIM(nome) AS nome,
-            UPPER(strip_accents(TRIM(nome))) AS nome_normalizado,
-            CAST(uf_id AS BIGINT) AS uf_id,
-            UPPER(TRIM(uf_sigla)) AS uf_sigla,
-            TRIM(uf_nome) AS uf_nome,
-            CAST(regiao_id AS BIGINT) AS regiao_id,
-            UPPER(TRIM(regiao_sigla)) AS regiao_sigla,
-            TRIM(regiao_nome) AS regiao_nome,
-            CAST(mesorregiao_id AS BIGINT) AS mesorregiao_id,
-            TRIM(mesorregiao_nome) AS mesorregiao_nome,
-            CAST(microrregiao_id AS BIGINT) AS microrregiao_id,
-            TRIM(microrregiao_nome) AS microrregiao_nome,
-            CAST(regiao_intermediaria_id AS BIGINT) AS regiao_intermediaria_id,
-            TRIM(regiao_intermediaria_nome) AS regiao_intermediaria_nome,
-            CAST(regiao_imediata_id AS BIGINT) AS regiao_imediata_id,
-            TRIM(regiao_imediata_nome) AS regiao_imediata_nome,
-            _ingested_at_utc AS _bronze_ingested_at_utc,
+            m.codigo_ibge,
+            m.nome,
+            m.nome_normalizado,
+            t.territorio_planejamento,
+            t.territorio_norma_referencia,
+            m.uf_id,
+            m.uf_sigla,
+            m.uf_nome,
+            m.regiao_id,
+            m.regiao_sigla,
+            m.regiao_nome,
+            m.mesorregiao_id,
+            m.mesorregiao_nome,
+            m.microrregiao_id,
+            m.microrregiao_nome,
+            m.regiao_intermediaria_id,
+            m.regiao_intermediaria_nome,
+            m.regiao_imediata_id,
+            m.regiao_imediata_nome,
+            m._ingested_at_utc AS _bronze_ingested_at_utc,
             CURRENT_TIMESTAMP AS _silver_processed_at_utc
-        FROM read_parquet('{_sql_path(BRONZE_MUNICIPIOS)}')
-        QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY codigo_ibge
-            ORDER BY _ingested_at_utc DESC
-        ) = 1
-        ORDER BY codigo_ibge ASC
+        FROM municipios_dedup m
+        LEFT JOIN territorios_seed t
+            ON m.codigo_ibge = t.codigo_ibge
+        ORDER BY m.codigo_ibge ASC
     """
     return _export_query_atomic(con, select_sql, SILVER_DIM_MUNICIPIOS)
 
@@ -128,11 +171,80 @@ def build_fato_censo2022(con: duckdb.DuckDBPyConnection) -> int:
     return _export_query_atomic(con, select_sql, SILVER_FATO_CENSO2022)
 
 
+def build_fato_alfabetizacao(con: duckdb.DuckDBPyConnection) -> int:
+    """Constrói a Tabela Fato de Educação (Taxa de Alfabetização 15+ anos — Censo 2022)."""
+    if not BRONZE_ALFABETIZACAO.exists():
+        raise FileNotFoundError(f"Arquivo Bronze não encontrado: {BRONZE_ALFABETIZACAO}")
+
+    select_sql = f"""
+        WITH base_limpa AS (
+            SELECT
+                CAST(codigo_ibge AS BIGINT) AS codigo_ibge,
+                CAST(TRIM(periodo) AS INTEGER) AS ano_referencia,
+                CASE
+                    WHEN TRIM(valor_raw) IN ('', '-', '..', '...', 'X', 'null', 'NULL') THEN NULL
+                    ELSE REPLACE(TRIM(valor_raw), ',', '.')
+                END AS valor_sanitizado,
+                _ingested_at_utc
+            FROM read_parquet('{_sql_path(BRONZE_ALFABETIZACAO)}')
+            WHERE variavel_id = 2513
+        )
+        SELECT
+            codigo_ibge,
+            ano_referencia,
+            MAX(TRY_CAST(valor_sanitizado AS DOUBLE)) AS taxa_alfabetizacao_pct,
+            MAX(_ingested_at_utc) AS _bronze_ingested_at_utc,
+            CURRENT_TIMESTAMP AS _silver_processed_at_utc
+        FROM base_limpa
+        GROUP BY codigo_ibge, ano_referencia
+        ORDER BY codigo_ibge ASC, ano_referencia ASC
+    """
+    return _export_query_atomic(con, select_sql, SILVER_FATO_ALFABETIZACAO)
+
+
+def build_fato_pib_municipios(con: duckdb.DuckDBPyConnection) -> int:
+    """Constrói a Tabela Fato de Economia (PIB Municipal e VAB setorial — IBGE 2023)."""
+    if not BRONZE_PIB.exists():
+        raise FileNotFoundError(f"Arquivo Bronze não encontrado: {BRONZE_PIB}")
+
+    select_sql = f"""
+        WITH base_limpa AS (
+            SELECT
+                CAST(codigo_ibge AS BIGINT) AS codigo_ibge,
+                CAST(TRIM(periodo) AS INTEGER) AS ano_referencia,
+                CAST(variavel_id AS BIGINT) AS variavel_id,
+                CASE
+                    WHEN TRIM(valor_raw) IN ('', '-', '..', '...', 'X', 'null', 'NULL') THEN NULL
+                    ELSE REPLACE(TRIM(valor_raw), ',', '.')
+                END AS valor_sanitizado,
+                _ingested_at_utc
+            FROM read_parquet('{_sql_path(BRONZE_PIB)}')
+        )
+        SELECT
+            codigo_ibge,
+            ano_referencia,
+            MAX(CASE WHEN variavel_id = 37 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS pib_mil_reais,
+            MAX(CASE WHEN variavel_id = 543 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS impostos_liquidos_mil_reais,
+            MAX(CASE WHEN variavel_id = 513 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS vab_agropecuaria_mil_reais,
+            MAX(CASE WHEN variavel_id = 517 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS vab_industria_mil_reais,
+            MAX(CASE WHEN variavel_id = 6575 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS vab_servicos_privados_mil_reais,
+            MAX(CASE WHEN variavel_id = 525 THEN TRY_CAST(valor_sanitizado AS DOUBLE) END) AS vab_adm_publica_mil_reais,
+            MAX(_ingested_at_utc) AS _bronze_ingested_at_utc,
+            CURRENT_TIMESTAMP AS _silver_processed_at_utc
+        FROM base_limpa
+        GROUP BY codigo_ibge, ano_referencia
+        ORDER BY codigo_ibge ASC, ano_referencia ASC
+    """
+    return _export_query_atomic(con, select_sql, SILVER_FATO_PIB)
+
+
 def run() -> None:
     con = duckdb.connect(database=":memory:")
     try:
         build_dim_municipios(con)
         build_fato_censo2022(con)
+        build_fato_alfabetizacao(con)
+        build_fato_pib_municipios(con)
     finally:
         con.close()
 
